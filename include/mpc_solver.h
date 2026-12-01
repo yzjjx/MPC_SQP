@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Control_Dynamics.h"
+#include "cost_ffun.h"
 
 #include <chrono>
 #include <cstddef>
@@ -16,6 +17,10 @@ struct TimingMetric {
 
 struct MpcTiming {
     TimingMetric total, sqp, rollout, integration_step, dynamics_jacobian, cost_derivatives;
+    // These and dynamics_jacobian are disjoint sections inside cost_derivatives.
+    TimingMetric jacobian_assembly, cost_gradient, local_hessian, hessian_assembly, hessian_propagation;
+    TimingMetric derivative_pack;  // BLASFEO output conversion after differentiate() returns.
+    double preparation_seconds = 0.0, feedback_seconds = 0.0;
     double qp_seconds = 0.0;
     int sqp_iterations = 0;
     std::optional<int> sqp_status;
@@ -27,12 +32,12 @@ struct MpcResult {
     double time;
     double cost;
     double constraint_violation;
-    bool converged;
+    bool converged;  // Legacy log field: RTI step succeeded, without an NLP convergence test.
 };
 
 class MpcSolver {
 public:
-    explicit MpcSolver(const std::string& urdf);
+    explicit MpcSolver(const std::string& urdf, const TrackingQ& Q = defaultTrackingQ());
     ~MpcSolver();
 
     // Return the first torque in the plan. Each reference row is [q_ref, dq_ref].

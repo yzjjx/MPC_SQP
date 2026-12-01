@@ -48,6 +48,21 @@ struct Sample {
     Joints q, dq;
 };
 
+TrackingQ readTrackingQ(const fs::path& path)
+{
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot open tracking Q file: " + path.string());
+    TrackingQ Q;
+    for (int i = 0; i < kStateDim; ++i) {
+        double& weight = Q.diagonal()[i];
+        if (!(file >> weight) || !std::isfinite(weight) || weight < 0.0)
+            throw std::runtime_error("Invalid or missing tracking Q weight " + std::to_string(i + 1));
+    }
+    std::string extra;
+    if (file >> extra) throw std::runtime_error("Expected exactly 14 tracking Q weights");
+    return Q;
+}
+
 std::vector<Sample> readTrajectory(const fs::path& path)
 {
     std::ifstream file(path);
@@ -202,7 +217,7 @@ void track(franka::Robot& robot, MpcSolver& solver, const std::vector<Sample>& p
             timing.end = Clock::now();
             if (!stop.stop_requested()) {
                 if (timing.end - snapshot.received_at >= kMaxCommandAge) {
-                    throw std::runtime_error("acados SQP MPC exceeded the 100 ms command age limit");
+                    throw std::runtime_error("acados SQP_RTI MPC exceeded the 100 ms command age limit");
                 }
                 published = {snapshot.received_at, timing.requested_command_torque};
                 timing.published = true;
@@ -314,15 +329,28 @@ void writeTimings(const fs::path& output, const std::vector<CycleTiming>& timing
         std::pair{"dynamics_jacobian", &MpcTiming::dynamics_jacobian},
         std::pair{"cost_derivatives", &MpcTiming::cost_derivatives},
     };
+    constexpr std::array matrix_metrics{
+        std::pair{"jacobian_assembly", &MpcTiming::jacobian_assembly},
+        std::pair{"cost_gradient", &MpcTiming::cost_gradient},
+        std::pair{"local_hessian", &MpcTiming::local_hessian},
+        std::pair{"hessian_assembly", &MpcTiming::hessian_assembly},
+        std::pair{"hessian_propagation", &MpcTiming::hessian_propagation},
+        std::pair{"derivative_pack", &MpcTiming::derivative_pack},
+    };
     std::ofstream file;
     file.exceptions(std::ios::failbit | std::ios::badbit);
     file.open(output);
     file << "cycle\tsource_time_s\tcycle_compute_ms\tcommand_age_ms\tupdate_period_ms\tcontrol_hz";
-    for (const auto& [name, member] : metrics) file << '\t' << name << "_ms\t" << name << "_calls";
+    const auto writeMetricNames = [&](const auto& fields) {
+        for (const auto& [name, member] : fields) file << '\t' << name << "_ms\t" << name << "_calls";
+    };
+    writeMetricNames(metrics);
     file << "\tsqp_iterations\tsqp_status\tqp_solve_ms\tcost\tconstraint_violation\tconverged\tpublished";
     writeJointColumns(file, "previous_command_tau");
     writeJointColumns(file, "mpc_command_tau");
-    file << "\tcycle_total_ms\tmpc_loop_hz\n" << std::fixed << std::setprecision(9);
+    file << "\tcycle_total_ms\tmpc_loop_hz";
+    writeMetricNames(matrix_metrics);
+    file << "\trti_preparation_ms\trti_feedback_ms\n" << std::fixed << std::setprecision(9);
     std::optional<Clock::time_point> previous;
     std::optional<Clock::time_point> previous_online_start;
     for (std::size_t i = 0; i < timings.size(); ++i) {
@@ -335,10 +363,13 @@ void writeTimings(const fs::path& output, const std::vector<CycleTiming>& timing
         } else {
             file << "\tnan\tnan";
         }
-        for (const auto& [name, member] : metrics) {
-            const auto& metric = t.mpc.*member;
-            file << '\t' << Milliseconds(metric.elapsed).count() << '\t' << metric.calls;
-        }
+        const auto writeMetricValues = [&](const auto& fields) {
+            for (const auto& [name, member] : fields) {
+                const auto& metric = t.mpc.*member;
+                file << '\t' << Milliseconds(metric.elapsed).count() << '\t' << metric.calls;
+            }
+        };
+        writeMetricValues(metrics);
         if (t.mpc.sqp_status) {
             file << '\t' << t.mpc.sqp_iterations << '\t' << *t.mpc.sqp_status << '\t' << 1000.0 * t.mpc.qp_seconds;
         } else {
@@ -352,6 +383,12 @@ void writeTimings(const fs::path& output, const std::vector<CycleTiming>& timing
         if (t.online && previous_online_start && t.start > *previous_online_start) {
             const double cycle_ms = Milliseconds(t.start - *previous_online_start).count();
             file << '\t' << cycle_ms << '\t' << 1000.0 / cycle_ms;
+        } else {
+            file << "\tnan\tnan";
+        }
+        writeMetricValues(matrix_metrics);
+        if (t.mpc.sqp_status) {
+            file << '\t' << 1000.0 * t.mpc.preparation_seconds << '\t' << 1000.0 * t.mpc.feedback_seconds;
         } else {
             file << "\tnan\tnan";
         }
@@ -426,29 +463,33 @@ void writeSamples(std::ostream& file, const std::vector<Sample>& samples)
 
 int main(int argc, char** argv)
 {
-    constexpr std::string_view usage = "Usage: franka_mpc [trajectory.txt [panda.urdf]]\n";
+    constexpr std::string_view usage = "Usage: franka_mpc [--q-weights weights.txt] [trajectory.txt [panda.urdf]]\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << usage;
+        std::cout << usage << "weights.txt: 7 position weights followed by 7 velocity weights, whitespace separated.\n";
         return 0;
     }
-    if (argc > 3) {
+    const bool custom_q = argc >= 2 && std::string_view(argv[1]) == "--q-weights";
+    const int first_path = custom_q ? 3 : 1;
+    if (argc < first_path || argc > first_path + 2) {
         std::cerr << usage;
         return 1;
     }
     try {
         const fs::path root = FRANKA_PROJECT_DIR;
-        const fs::path urdf = argc == 3 ? fs::path(argv[2]) : root / "urdf/Panda_nohand.urdf";
-        const fs::path input = argc >= 2 ? fs::path(argv[1]) : root / kDefaultTrajectory;
+        const TrackingQ Q = custom_q ? readTrackingQ(argv[2]) : defaultTrackingQ();
+        const fs::path urdf = argc > first_path + 1 ? fs::path(argv[first_path + 1]) : root / "urdf/Panda_nohand.urdf";
+        const fs::path input = argc > first_path ? fs::path(argv[first_path]) : root / kDefaultTrajectory;
         const auto path = readTrajectory(input);
         const auto directory = root / "Traj_out";
         fs::create_directories(directory);
-        const auto run_name = input.stem().string() + "_" + runTimestamp();
+        const auto run_name = input.stem().string() + "_rti_" + runTimestamp();
         const auto output = directory / (run_name + "_actual.txt");
         const auto timing_directory = root / "Time_out";
         fs::create_directories(timing_directory);
         const auto timing_output = timing_directory / (run_name + "_timing.txt");
         const auto fault_output = timing_directory / (run_name + "_fault.txt");
-        franka_mpc::MpcSolver solver(urdf.string());
+        franka_mpc::MpcSolver solver(urdf.string(), Q);
+        std::cout << "SQP_RTI tracking Q diagonal [q1..q7 dq1..dq7]: " << Q.diagonal().transpose() << '\n';
         // 连接机器人前，先沿参考轨迹运行 RNEA，并组装首轮 SQP 的 2 ms 力矩初值。
         const auto initial_torque_guess = precomputeInitialTorqueGuess(path, solver);
         std::vector<Sample> measured;

@@ -8,7 +8,7 @@ if nargin < 1 || isempty(referenceFile)
     referenceFile = fullfile(projectDir, 'Traj_in', 'circle_R200_joint_poses_Franka_V100.txt');
 end
 if nargin < 2 || isempty(measuredFile)
-    files = dir(fullfile(projectDir, 'Traj_out', '*.txt'));
+    files = dir(fullfile(projectDir, 'Traj_out', '2_41_EU.txt'));
     files = files(~[files.isdir]);
     assert(~isempty(files), 'Traj_out 中没有实测轨迹 TXT 文件。');
     [~, latest] = max([files.datenum]);
