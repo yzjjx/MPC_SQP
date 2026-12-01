@@ -1,0 +1,366 @@
+#include "mpc_solver.h"
+
+#include "cost_ffun.h"
+#include "nonlcon.h"
+
+#include <acados_c/ocp_nlp_interface.h>
+#include <blasfeo_d_aux.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+namespace franka_mpc {
+namespace {
+
+constexpr int kDecisionDim = kJoints * kIntervals;
+constexpr int kSqpIterations = 60;
+constexpr double kTorqueMargin = 1e-6;
+using ControlSequence = Eigen::Matrix<double, kJoints, kIntervals>;
+using StateMatrix = Eigen::Matrix<double, kAugmentedDim, kAugmentedDim>;
+using InputMatrix = Eigen::Matrix<double, kAugmentedDim, kJoints>;
+using TorqueMatrix = Eigen::Matrix<double, kJoints, kJoints>;
+using StateInputCoupling = Eigen::Matrix<double, kAugmentedDim, Eigen::Dynamic>;
+
+class ScopedTimer {
+public:
+    explicit ScopedTimer(TimingMetric& metric) : metric_(metric) {}
+    ScopedTimer(const ScopedTimer&) = delete;
+    ScopedTimer& operator=(const ScopedTimer&) = delete;
+    ~ScopedTimer()
+    {
+        metric_.elapsed += std::chrono::steady_clock::now() - start_;
+        ++metric_.calls;
+    }
+
+private:
+    TimingMetric& metric_;
+    const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+};
+
+}  // namespace
+
+class MpcSolver::AcadosSolver {
+public:
+    AcadosSolver(ControlDynamics& dynamics, const JointVector& limit, MpcTiming& timing)
+        : dynamics_(dynamics), timing_(timing)
+    {
+        // One acados stage holds the full torque sequence in u. Robot states are
+        // eliminated through rollout, so both acados state dimensions are zero.
+        std::unique_ptr<ocp_nlp_plan_t, decltype(&ocp_nlp_plan_destroy)> plan(
+            ocp_nlp_plan_create(1), ocp_nlp_plan_destroy);
+        plan->nlp_solver = SQP;
+        plan->ocp_qp_solver_plan.qp_solver = FULL_CONDENSING_HPIPM;
+        plan->nlp_dynamics[0] = DISCRETE_MODEL;
+        plan->nlp_cost[0] = EXTERNAL;
+        plan->nlp_cost[1] = LINEAR_LS;
+        plan->nlp_constraints[0] = BGH;
+        plan->nlp_constraints[1] = BGH;
+        plan->regularization = NO_REGULARIZE;
+        plan->globalization = MERIT_BACKTRACKING;
+
+        config_.reset(ocp_nlp_config_create(*plan));
+        dims_.reset(ocp_nlp_dims_create(config_.get()));
+        const int zero_dims[2] = {0, 0};
+        const int input_dims[2] = {kDecisionDim, 0};
+        ocp_nlp_dims_set_opt_vars(config_.get(), dims_.get(), "nx", zero_dims);
+        ocp_nlp_dims_set_opt_vars(config_.get(), dims_.get(), "nu", input_dims);
+        ocp_nlp_dims_set_opt_vars(config_.get(), dims_.get(), "nz", zero_dims);
+        ocp_nlp_dims_set_opt_vars(config_.get(), dims_.get(), "ns", zero_dims);
+        const int bound_count = kDecisionDim;
+        ocp_nlp_dims_set_constraints(config_.get(), dims_.get(), 0, "nbu", &bound_count);
+        const int terminal_residual_dim = 0;
+        ocp_nlp_dims_set_cost(config_.get(), dims_.get(), 1, "ny", &terminal_residual_dim);
+
+        in_.reset(ocp_nlp_in_create(config_.get(), dims_.get()));
+        out_.reset(ocp_nlp_out_create(config_.get(), dims_.get()));
+        double duration = kIntervals * kStep;
+        double cost_scaling = 1.0;
+        ocp_nlp_in_set(config_.get(), dims_.get(), in_.get(), 0, "Ts", &duration);
+        ocp_nlp_cost_model_set(config_.get(), dims_.get(), in_.get(), 0, "scaling", &cost_scaling);
+        ocp_nlp_dynamics_model_set(config_.get(), dims_.get(), in_.get(), 0, "disc_dyn_fun", &empty_dynamics_);
+        ocp_nlp_dynamics_model_set(config_.get(), dims_.get(), in_.get(), 0, "disc_dyn_fun_jac", &empty_dynamics_);
+        ocp_nlp_cost_model_set(config_.get(), dims_.get(), in_.get(), 0, "ext_cost_fun", &value_callback_.function);
+        ocp_nlp_cost_model_set(config_.get(), dims_.get(), in_.get(), 0, "ext_cost_fun_jac", &gradient_callback_.function);
+        ocp_nlp_cost_model_set(config_.get(), dims_.get(), in_.get(), 0, "ext_cost_fun_jac_hess", &hessian_callback_.function);
+
+        std::array<int, kDecisionDim> indices;
+        std::iota(indices.begin(), indices.end(), 0);
+        ControlSequence upper = limit.replicate<1, kIntervals>();
+        ControlSequence lower = -upper;
+        ocp_nlp_constraints_model_set(config_.get(), dims_.get(), in_.get(), out_.get(), 0, "idxbu", indices.data());
+        ocp_nlp_constraints_model_set(config_.get(), dims_.get(), in_.get(), out_.get(), 0, "lbu", lower.data());
+        ocp_nlp_constraints_model_set(config_.get(), dims_.get(), in_.get(), out_.get(), 0, "ubu", upper.data());
+
+        opts_.reset(ocp_nlp_solver_opts_create(config_.get(), dims_.get()));
+        int max_iter = kSqpIterations;
+        ocp_nlp_solver_opts_set(config_.get(), opts_.get(), "max_iter", &max_iter);
+        solver_.reset(ocp_nlp_solver_create(config_.get(), dims_.get(), opts_.get(), in_.get()));
+        const int status = ocp_nlp_precompute(solver_.get(), in_.get(), out_.get());
+        if (status != ACADOS_SUCCESS) {
+            throw std::runtime_error("acados SQP precompute failed with status " + std::to_string(status));
+        }
+    }
+
+    int solve(const AugmentedState& initial, const ReferenceWindow& reference, ControlSequence& controls)
+    {
+        initial_ = initial;
+        reference_ = reference;
+        callback_error_ = nullptr;
+        std::array<double, 2 * kDecisionDim> multipliers{};
+        ocp_nlp_out_set(config_.get(), dims_.get(), out_.get(), in_.get(), 0, "lam", multipliers.data());
+        ocp_nlp_out_set(config_.get(), dims_.get(), out_.get(), in_.get(), 0, "u", controls.data());
+        int status;
+        {
+            const ScopedTimer timer(timing_.sqp);
+            status = ocp_nlp_solve(solver_.get(), in_.get(), out_.get());
+        }
+        timing_.sqp_status = status;
+        ocp_nlp_get(solver_.get(), "sqp_iter", &timing_.sqp_iterations);
+        ocp_nlp_get(solver_.get(), "time_qp", &timing_.qp_seconds);
+        if (callback_error_) std::rethrow_exception(callback_error_);
+
+        if (status != ACADOS_SUCCESS && status != ACADOS_MAXITER && status != ACADOS_MINSTEP) {
+            throw std::runtime_error("acados SQP failed with status " + std::to_string(status));
+        }
+        ocp_nlp_out_get(config_.get(), dims_.get(), out_.get(), 0, "u", controls.data());
+        return status;
+    }
+
+    double rollout(const ControlSequence& controls)
+    {
+        const ScopedTimer timer(timing_.rollout);
+        states_[0] = initial_;
+        double cost = 0.0;
+        for (int k = 0; k < kIntervals; ++k) {
+            const JointVector torque = controls.col(k);
+            cost += cost_ffun(states_[k], torque, reference_.row(k).transpose());
+            {
+                const ScopedTimer step_timer(timing_.integration_step);
+                states_[k + 1] = dynamics_.step(states_[k], torque);
+            }
+            if (!states_[k + 1].allFinite() || !std::isfinite(cost)) {
+                return std::numeric_limits<double>::infinity();
+            }
+        }
+        return cost + cost_ffun(states_.back(), reference_.row(kIntervals).transpose());
+    }
+
+    ReferenceWindow predictedStates() const
+    {
+        ReferenceWindow predicted;
+        for (int k = 0; k < kNodes; ++k) {
+            predicted.row(k) = states_[k].head<kStateDim>().transpose();
+        }
+        return predicted;
+    }
+
+private:
+    enum class Derivatives { none, gradient, hessian };
+
+    struct CostCallback {
+        external_function_generic function;
+        AcadosSolver* solver;
+        Derivatives derivatives;
+    };
+
+    static std::size_t workspaceSize(void*) noexcept { return 0; }
+    static void setWorkspace(void*, void*) noexcept {}
+    static void emptyDynamics(void*, ext_fun_arg_t*, void**, ext_fun_arg_t*, void**) noexcept {}
+
+    static void evaluateCost(void* callback, ext_fun_arg_t*, void** in, ext_fun_arg_t*, void** out) noexcept
+    {
+        // acados passes the address of the first member of CostCallback.
+        static_assert(std::is_standard_layout_v<CostCallback>);
+        const auto& binding = *static_cast<CostCallback*>(callback);
+        auto& solver = *binding.solver;
+        auto& value = *static_cast<double*>(out[0]);
+        const auto* input = static_cast<const blasfeo_dvec_args*>(in[1]);
+        ControlSequence controls;
+        blasfeo_unpack_dvec(kDecisionDim, input->x, input->xi, controls.data(), 1);
+        try {
+            if (solver.callback_error_) std::rethrow_exception(solver.callback_error_);
+            value = solver.rollout(controls);
+            if (binding.derivatives == Derivatives::none) return;
+
+            if (!std::isfinite(value)) throw std::runtime_error("Non-finite Franka rollout in acados SQP");
+            const bool with_hessian = binding.derivatives == Derivatives::hessian;
+            solver.differentiate(controls, with_hessian);
+            blasfeo_pack_dvec(kDecisionDim, solver.gradient_.data(), 1, static_cast<blasfeo_dvec*>(out[1]), 0);
+            if (with_hessian) {
+                blasfeo_pack_dmat(kDecisionDim, kDecisionDim, solver.hessian_.data(), kDecisionDim,
+                                  static_cast<blasfeo_dmat*>(out[2]), 0, 0);
+            }
+        } catch (...) {
+            solver.callback_error_ = std::current_exception();
+            value = std::numeric_limits<double>::quiet_NaN();
+            if (binding.derivatives != Derivatives::none) {
+                blasfeo_dvecse(kDecisionDim, value, static_cast<blasfeo_dvec*>(out[1]), 0);
+            }
+            if (binding.derivatives == Derivatives::hessian) {
+                blasfeo_dgese(kDecisionDim, kDecisionDim, 0.0, static_cast<blasfeo_dmat*>(out[2]), 0, 0);
+            }
+        }
+    }
+
+    void differentiate(const ControlSequence& controls, bool with_hessian)
+    {
+        const ScopedTimer timer(timing_.cost_derivatives);
+        AugmentedState p;
+        cost_ffun_gradient(states_.back(), reference_.row(kIntervals).transpose(), p);
+
+        StateMatrix P, Q;
+        InputMatrix S;
+        TorqueMatrix R;
+        if (with_hessian) {
+            cost_ffun_hessian(P);
+            cost_ffun_hessian(Q, S, R);
+        }
+
+        // Differentiate the rollout in reverse. p and P are the state gradient
+        // and Gauss-Newton curvature with the remaining torques held fixed.
+        // coupling_ holds their mixed state/torque Hessian blocks.
+        for (int k = kIntervals - 1; k >= 0; --k) {
+            const JointVector torque = controls.col(k);
+            const AugmentedState& x = states_[k];
+            ControlDynamics::AccelerationJacobian acceleration;
+            {
+                const ScopedTimer jacobian_timer(timing_.dynamics_jacobian);
+                acceleration = dynamics_.accelerationJacobian(x.head<kStateDim>(), torque);
+            }
+            StateMatrix A = StateMatrix::Zero();
+            A.topLeftCorner<kStateDim, kStateDim>().setIdentity();
+            A.block<kJoints, kJoints>(0, kJoints).diagonal().setConstant(kStep);
+            A.block<kJoints, kStateDim>(kJoints, 0) += kStep * acceleration.leftCols<kStateDim>();
+            InputMatrix B = InputMatrix::Zero();
+            B.middleRows<kJoints>(kJoints) = kStep * acceleration.rightCols<kJoints>();
+            B.bottomRows<kJoints>().setIdentity();
+
+            AugmentedState Lx;
+            JointVector Lu;
+            cost_ffun_gradient(x, torque, reference_.row(k).transpose(), Lx, Lu);
+            gradient_.col(k) = Lu + B.transpose() * p;
+            p = (Lx + A.transpose() * p).eval();
+
+            if (!with_hessian) continue;
+            // Chain rule for the quadratic model. Fill the block coupling
+            // u_k to future actions before propagating it back through A.
+            const int offset = k * kJoints;
+            const int remaining = kDecisionDim - offset - kJoints;
+            if (remaining > 0) {
+                auto future = coupling_.rightCols(remaining);
+                auto upper = hessian_.block(offset, offset + kJoints, kJoints, remaining);
+                upper.noalias() = B.transpose() * future;
+                hessian_.block(offset + kJoints, offset, remaining, kJoints) = upper.transpose();
+                auto propagated = coupling_scratch_.leftCols(remaining);
+                propagated.noalias() = A.transpose() * future;
+                future = propagated;
+            }
+            const InputMatrix PB = P * B;
+            hessian_.block<kJoints, kJoints>(offset, offset) = R + B.transpose() * PB;
+            coupling_.middleCols<kJoints>(offset) = S + A.transpose() * PB;
+            const StateMatrix PA = P * A;
+            P = Q + A.transpose() * PA;
+        }
+        if (!gradient_.allFinite() || (with_hessian && !hessian_.allFinite())) {
+            throw std::runtime_error("Non-finite Franka cost derivatives in acados SQP");
+        }
+    }
+
+    ControlDynamics& dynamics_;
+    MpcTiming& timing_;
+    AugmentedState initial_;
+    ReferenceWindow reference_;
+    std::array<AugmentedState, kNodes> states_;
+    ControlSequence gradient_;
+    Eigen::MatrixXd hessian_{kDecisionDim, kDecisionDim};
+    StateInputCoupling coupling_{kAugmentedDim, kDecisionDim};
+    StateInputCoupling coupling_scratch_{kAugmentedDim, kDecisionDim};
+    std::exception_ptr callback_error_;
+
+    external_function_generic empty_dynamics_{&emptyDynamics, &workspaceSize, &setWorkspace};
+    CostCallback value_callback_{{&evaluateCost, &workspaceSize, &setWorkspace}, this, Derivatives::none};
+    CostCallback gradient_callback_{{&evaluateCost, &workspaceSize, &setWorkspace}, this, Derivatives::gradient};
+    CostCallback hessian_callback_{{&evaluateCost, &workspaceSize, &setWorkspace}, this, Derivatives::hessian};
+
+    std::unique_ptr<ocp_nlp_config, decltype(&ocp_nlp_config_destroy)> config_{nullptr, ocp_nlp_config_destroy};
+    std::unique_ptr<ocp_nlp_dims, decltype(&ocp_nlp_dims_destroy)> dims_{nullptr, ocp_nlp_dims_destroy};
+    std::unique_ptr<ocp_nlp_in, decltype(&ocp_nlp_in_destroy)> in_{nullptr, ocp_nlp_in_destroy};
+    std::unique_ptr<ocp_nlp_out, decltype(&ocp_nlp_out_destroy)> out_{nullptr, ocp_nlp_out_destroy};
+    std::unique_ptr<void, decltype(&ocp_nlp_solver_opts_destroy)> opts_{nullptr, ocp_nlp_solver_opts_destroy};
+    std::unique_ptr<ocp_nlp_solver, decltype(&ocp_nlp_solver_destroy)> solver_{nullptr, ocp_nlp_solver_destroy};
+};
+
+MpcSolver::MpcSolver(const std::string& urdf) : dynamics_(urdf), effort_limit_(dynamics_.effortLimits())
+{
+    if (!effort_limit_.allFinite() || effort_limit_.minCoeff() <= kTorqueMargin) {
+        throw std::invalid_argument("Invalid Franka torque limits in the URDF");
+    }
+    const JointVector limit = effort_limit_.array() - kTorqueMargin;
+    acados_ = std::make_unique<AcadosSolver>(dynamics_, limit, timing_);
+}
+
+MpcSolver::~MpcSolver() = default;
+
+JointVector MpcSolver::solve(double time, const State& measured, const JointVector& previous_torque,
+                             const ReferenceWindow& reference, const TorqueWindow* torque_guess)
+{
+    timing_ = {};
+    const ScopedTimer total_timer(timing_.total);
+    if (!std::isfinite(time) || !measured.allFinite() || !previous_torque.allFinite() || !reference.allFinite()) {
+        throw std::invalid_argument("Non-finite MPC input");
+    }
+
+    ControlSequence controls;
+    if (result_ && time >= result_->time) {
+        // Shift by the elapsed sampling steps and repeat the last torque to fill the tail.
+        const double elapsed = std::min(time - result_->time, (kIntervals - 1) * kStep);
+        const int shift = static_cast<int>(std::lround(elapsed / kStep));
+        for (int k = 0; k < kIntervals; ++k) {
+            controls.col(k) = result_->torque.row(std::min(k + shift, kIntervals - 1)).transpose();
+        }
+    } else if (torque_guess) {
+        if (!torque_guess->allFinite()) throw std::invalid_argument("Non-finite torque guess");
+        controls = torque_guess->transpose();
+    } else {
+        controls = previous_torque.replicate<1, kIntervals>();
+    }
+    const JointVector limit = effort_limit_.array() - kTorqueMargin;
+    controls = controls.cwiseMax(-limit.replicate<1, kIntervals>()).cwiseMin(limit.replicate<1, kIntervals>());
+
+    AugmentedState initial;
+    initial << measured, previous_torque;
+    const int status = acados_->solve(initial, reference, controls);
+    if (!controls.allFinite()) throw std::runtime_error("Non-finite acados torque");
+
+    MpcResult next;
+    next.time = time;
+    next.converged = status == ACADOS_SUCCESS;
+    next.constraint_violation = 0.0;
+    for (int k = 0; k < kIntervals; ++k) {
+        next.constraint_violation = std::max(next.constraint_violation, nonlcon(controls.col(k), effort_limit_).g.maxCoeff());
+    }
+    next.cost = acados_->rollout(controls);
+    if (next.constraint_violation > 0.0 || !std::isfinite(next.cost)) {
+        throw std::runtime_error("acados SQP could not return a finite, torque-feasible rollout");
+    }
+    next.states = acados_->predictedStates();
+    next.torque = controls.transpose();
+    result_ = next;
+    return controls.col(0);
+}
+
+JointVector MpcSolver::referenceTorque(const State& state, const JointVector& acceleration)
+{
+    const JointVector torque = dynamics_.inverseDynamics(state, acceleration);
+    if (!torque.allFinite()) throw std::runtime_error("Non-finite Pinocchio reference torque");
+    return torque;
+}
+
+}  // namespace franka_mpc
