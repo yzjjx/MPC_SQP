@@ -7,7 +7,7 @@ namespace franka_mpc {
 inline constexpr int kJoints = 7;
 inline constexpr int kStateDim = 2 * kJoints;
 inline constexpr int kAugmentedDim = kStateDim + kJoints;
-inline constexpr int kNodes = 80;
+inline constexpr int kNodes = 41;
 inline constexpr int kIntervals = kNodes - 1;
 inline constexpr double kStep = 0.002;  // s
 

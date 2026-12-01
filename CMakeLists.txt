@@ -2,9 +2,16 @@ cmake_minimum_required(VERSION 3.16)
 project(franka_single_shooting_sqp LANGUAGES CXX)
 
 find_package(Eigen3 REQUIRED CONFIG)
-find_package(pinocchio REQUIRED CONFIG)
 # The C API used here follows acados v0.6.1.
-find_package(acados REQUIRED CONFIG)
+find_package(acados REQUIRED CONFIG HINTS
+    "$ENV{ACADOS_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/_deps/acados-install")
+
+# Add the robotpkg prefix after acados has resolved its own BLASFEO dependency.
+if(IS_DIRECTORY "/opt/openrobots")
+    list(APPEND CMAKE_PREFIX_PATH "/opt/openrobots")
+endif()
+find_package(pinocchio REQUIRED CONFIG)
 find_package(Franka REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 
