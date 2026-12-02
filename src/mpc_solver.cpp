@@ -162,7 +162,7 @@ public:
             cost += cost_ffun(states_[k], torque, reference_.row(k).transpose(), tracking_q_);
             {
                 const ScopedTimer step_timer(timing_.integration_step);
-                states_[k + 1] = dynamics_.step(states_[k], torque, rk4_stages_[k]);
+                states_[k + 1] = dynamics_.step(states_[k], torque, integration_stages_[k]);
             }
             if (!states_[k + 1].allFinite() || !std::isfinite(cost)) {
                 return std::numeric_limits<double>::infinity();
@@ -260,14 +260,14 @@ private:
             {
                 const ScopedTimer jacobian_timer(timing_.dynamics_jacobian);
                 for (std::size_t stage = 0; stage < acceleration.size(); ++stage) {
-                    acceleration[stage] = dynamics_.accelerationJacobian(rk4_stages_[k][stage], torque);
+                    acceleration[stage] = dynamics_.accelerationJacobian(integration_stages_[k][stage], torque);
                 }
             }
             StateMatrix A;
             InputMatrix B;
             {
                 const ScopedTimer assembly_timer(timing_.jacobian_assembly);
-                const auto jacobian = ControlDynamics::rk4StepJacobian(acceleration);
+                const auto jacobian = ControlDynamics::trapezoidalStepJacobian(acceleration);
                 A.setZero();
                 A.topLeftCorner<kStateDim, kStateDim>() = jacobian.leftCols<kStateDim>();
                 B.topRows<kStateDim>() = jacobian.rightCols<kJoints>();
@@ -339,7 +339,7 @@ private:
     AugmentedState initial_;
     ReferenceWindow reference_;
     std::array<AugmentedState, kNodes> states_;
-    std::array<ControlDynamics::Rk4Stages, kIntervals> rk4_stages_;
+    std::array<ControlDynamics::StageStates, kIntervals> integration_stages_;
     ControlSequence controls_, callback_controls_;
     ControlSequence gradient_;
     Eigen::MatrixXd hessian_;

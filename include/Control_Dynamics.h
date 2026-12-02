@@ -17,18 +17,18 @@ namespace franka_mpc {
 class ControlDynamics {
 public:
     using AccelerationJacobian = Eigen::Matrix<double, kJoints, kAugmentedDim>;
-    using Rk4Stages = std::array<State, 4>;
-    using StageJacobians = std::array<AccelerationJacobian, 4>;
+    using StageStates = std::array<State, 2>;
+    using StageJacobians = std::array<AccelerationJacobian, 2>;
     using StepJacobian = Eigen::Matrix<double, kStateDim, kStateDim + kJoints>;
 
     explicit ControlDynamics(const std::string& urdf);
 
     // x = [q, dq, tau_previous], u = tau. Gravity is compensated by FCI.
     AugmentedState step(const AugmentedState& x, const JointVector& u);
-    AugmentedState step(const AugmentedState& x, const JointVector& u, Rk4Stages& stages);
+    AugmentedState step(const AugmentedState& x, const JointVector& u, StageStates& stages);
     AccelerationJacobian accelerationJacobian(const State& x, const JointVector& u);
-    // Derivative of the RK4 [q, dq] update with respect to [q, dq, u].
-    static StepJacobian rk4StepJacobian(const StageJacobians& acceleration);
+    // Derivative of the explicit trapezoidal [q, dq] update with respect to [q, dq, u].
+    static StepJacobian trapezoidalStepJacobian(const StageJacobians& acceleration);
     JointVector inverseDynamics(const State& x, const JointVector& acceleration);
     JointVector effortLimits() const;
 

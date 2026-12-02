@@ -22,6 +22,7 @@ add_executable(franka_mpc
     src/Control_Dynamics.cpp
     src/cost_ffun.cpp
     src/nonlcon.cpp)
+set_target_properties(franka_mpc PROPERTIES OUTPUT_NAME franka_MPC_Trapezoidal)
 target_compile_features(franka_mpc PRIVATE cxx_std_20)
 target_include_directories(franka_mpc PRIVATE include)
 target_compile_definitions(franka_mpc PRIVATE FRANKA_PROJECT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

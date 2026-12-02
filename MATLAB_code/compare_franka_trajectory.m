@@ -1,6 +1,6 @@
 function compare_franka_trajectory(referenceFile, measuredFile)
 %COMPARE_FRANKA_TRAJECTORY 绘制 Franka 七轴参考与实测轨迹对比图。
-%   compare_franka_trajectory() 使用项目默认参考轨迹和 Traj_out 中最近修改的 TXT。
+%   compare_franka_trajectory() 使用项目默认参考轨迹和归档的 0.5 s、41 节点欧拉实测轨迹。
 %   compare_franka_trajectory(referenceFile, measuredFile) 对比指定的两个文件。
 
 projectDir = fileparts(fileparts(mfilename('fullpath')));
@@ -8,11 +8,7 @@ if nargin < 1 || isempty(referenceFile)
     referenceFile = fullfile(projectDir, 'Traj_in', 'circle_R200_joint_poses_Franka_V100.txt');
 end
 if nargin < 2 || isempty(measuredFile)
-    files = dir(fullfile(projectDir, 'Traj_out', '2_101.txt'));
-    files = files(~[files.isdir]);
-    assert(~isempty(files), 'Traj_out 中没有实测轨迹 TXT 文件。');
-    [~, latest] = max([files.datenum]);
-    measuredFile = fullfile(files(latest).folder, files(latest).name);
+    measuredFile = fullfile(projectDir, 'Traj_out', '20261202', '0.5_41_RK4.txt');
 end
 
 joints = 1:7;

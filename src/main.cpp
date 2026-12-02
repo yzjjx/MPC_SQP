@@ -500,7 +500,7 @@ void writeSamples(std::ostream& file, const std::vector<Sample>& samples)
 int main(int argc, char** argv)
 {
     constexpr std::string_view usage =
-        "Usage: franka_mpc [--mpc-period-ms ms] [--q-weights weights.txt] [trajectory.txt [panda.urdf]]\n";
+        "Usage: franka_MPC_Trapezoidal [--mpc-period-ms ms] [--q-weights weights.txt] [trajectory.txt [panda.urdf]]\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << usage << "--mpc-period-ms: minimum state-sample interval in ms (default "
                   << kDefaultSolveIntervalMs << ", range [1, " << kMaxCommandAge.count() << ")).\n"
