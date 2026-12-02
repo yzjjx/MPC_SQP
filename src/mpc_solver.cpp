@@ -162,7 +162,7 @@ public:
             cost += cost_ffun(states_[k], torque, reference_.row(k).transpose(), tracking_q_);
             {
                 const ScopedTimer step_timer(timing_.integration_step);
-                states_[k + 1] = dynamics_.step(states_[k], torque);
+                states_[k + 1] = dynamics_.step(states_[k], torque, rk4_stages_[k]);
             }
             if (!states_[k + 1].allFinite() || !std::isfinite(cost)) {
                 return std::numeric_limits<double>::infinity();
@@ -256,21 +256,21 @@ private:
             const bool shared_with_next_step = k < first_hold_steps_ - 1;
             const JointVector torque = controls.col(block);
             const AugmentedState& x = states_[k];
-            ControlDynamics::AccelerationJacobian acceleration;
+            ControlDynamics::StageJacobians acceleration;
             {
                 const ScopedTimer jacobian_timer(timing_.dynamics_jacobian);
-                acceleration = dynamics_.accelerationJacobian(x.head<kStateDim>(), torque);
+                for (std::size_t stage = 0; stage < acceleration.size(); ++stage) {
+                    acceleration[stage] = dynamics_.accelerationJacobian(rk4_stages_[k][stage], torque);
+                }
             }
             StateMatrix A;
             InputMatrix B;
             {
                 const ScopedTimer assembly_timer(timing_.jacobian_assembly);
+                const auto jacobian = ControlDynamics::rk4StepJacobian(acceleration);
                 A.setZero();
-                A.topLeftCorner<kStateDim, kStateDim>().setIdentity();
-                A.block<kJoints, kJoints>(0, kJoints).diagonal().setConstant(kStep);
-                A.block<kJoints, kStateDim>(kJoints, 0) += kStep * acceleration.leftCols<kStateDim>();
-                B.setZero();
-                B.middleRows<kJoints>(kJoints) = kStep * acceleration.rightCols<kJoints>();
+                A.topLeftCorner<kStateDim, kStateDim>() = jacobian.leftCols<kStateDim>();
+                B.topRows<kStateDim>() = jacobian.rightCols<kJoints>();
                 B.bottomRows<kJoints>().setIdentity();
             }
             {
@@ -339,6 +339,7 @@ private:
     AugmentedState initial_;
     ReferenceWindow reference_;
     std::array<AugmentedState, kNodes> states_;
+    std::array<ControlDynamics::Rk4Stages, kIntervals> rk4_stages_;
     ControlSequence controls_, callback_controls_;
     ControlSequence gradient_;
     Eigen::MatrixXd hessian_;

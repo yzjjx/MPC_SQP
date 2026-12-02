@@ -1,6 +1,6 @@
 # Franka 单重打靶MPC：使用SQP求解器
 
-使用单重打靶法实现MPC控制器，使用Pinocchio计算ABA，使用显式欧拉积分预测
+MPC 使用单重打靶法预测轨迹。每个预测区间采用经典四阶 Runge–Kutta（RK4）积分，四个阶段使用同一组关节力矩，并通过 Pinocchio 的 ABA 计算加速度。SQP 使用该 RK4 离散映射的解析雅可比。
 
 力矩初始猜测使用RNEA计算，方便优化器计算
 
