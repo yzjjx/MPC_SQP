@@ -37,13 +37,15 @@ struct MpcResult {
 
 class MpcSolver {
 public:
-    explicit MpcSolver(const std::string& urdf, const TrackingQ& Q = defaultTrackingQ());
+    explicit MpcSolver(const std::string& urdf, const TrackingQ& Q = defaultTrackingQ(),
+                       double control_hold_s = kStep);
     ~MpcSolver();
 
     // Return the first torque in the plan. Each reference row is [q_ref, dq_ref].
     JointVector solve(double time, const State& measured, const JointVector& previous_torque,
                       const ReferenceWindow& reference, const TorqueWindow* torque_guess = nullptr);
     JointVector referenceTorque(const State& state, const JointVector& acceleration);
+    int firstHoldSteps() const;
     const std::optional<MpcResult>& result() const { return result_; }
     const MpcTiming& timing() const { return timing_; }
 
