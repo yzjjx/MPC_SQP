@@ -8,7 +8,7 @@ namespace franka_mpc {
 inline constexpr int kJoints = 7;
 inline constexpr int kStateDim = 2 * kJoints;
 inline constexpr int kAugmentedDim = kStateDim + kJoints;
-inline constexpr double kPredictionHorizonSeconds = 0.08;
+inline constexpr double kPredictionHorizonSeconds = 1.0;
 inline constexpr int kNodes = 41;
 static_assert(kNodes >= 2, "The prediction grid needs at least two nodes.");
 static_assert(kPredictionHorizonSeconds > 0.0 &&
