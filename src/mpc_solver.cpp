@@ -31,9 +31,27 @@ int holdSteps(double hold_s)
     if (!std::isfinite(hold_s) || hold_s <= 0.0) {
         throw std::invalid_argument("MPC hold time must be finite and positive");
     }
-    const double steps = std::clamp(hold_s / kStep, 1.0, static_cast<double>(kIntervals));
+    if (hold_s >= kPredictionHorizonSeconds) return kIntervals;
+    if (kIntervals == 1) throw std::invalid_argument("A hold shorter than the horizon requires at least three nodes");
+    // Reserve a tail interval whenever the first command ends before the horizon.
+    const double steps = std::clamp(hold_s / kStep, 1.0, static_cast<double>(kIntervals - 1));
     // Round up to cover the hold on the prediction grid, allowing floating-point roundoff.
     return static_cast<int>(std::ceil(steps - 4.0 * std::numeric_limits<double>::epsilon() * steps));
+}
+
+PredictionTimes predictionGrid(double hold_s, int held_steps)
+{
+    // Put a node exactly at the end of the first command. Subdivide each side uniformly.
+    const double boundary = std::min(hold_s, kPredictionHorizonSeconds);
+    PredictionTimes times{};
+    for (int k = 1; k <= held_steps; ++k) {
+        times[k] = boundary * (static_cast<double>(k) / held_steps);
+    }
+    for (int k = held_steps + 1; k <= kIntervals; ++k) {
+        const double fraction = static_cast<double>(k - held_steps) / (kIntervals - held_steps);
+        times[k] = std::lerp(boundary, kPredictionHorizonSeconds, fraction);
+    }
+    return times;
 }
 
 class ScopedTimer {
@@ -57,9 +75,10 @@ private:
 class MpcSolver::AcadosSolver {
 public:
     AcadosSolver(ControlDynamics& dynamics, const JointVector& limit, const TrackingQ& Q, MpcTiming& timing,
-                 int first_hold_steps)
-        : dynamics_(dynamics), tracking_q_(Q), timing_(timing), first_hold_steps_(first_hold_steps),
-          control_count_(kIntervals - first_hold_steps + 1), decision_dim_(kJoints * control_count_),
+                 double hold_s)
+        : dynamics_(dynamics), tracking_q_(Q), timing_(timing), first_hold_steps_(holdSteps(hold_s)),
+          times_(predictionGrid(hold_s, first_hold_steps_)),
+          control_count_(kIntervals - first_hold_steps_ + 1), decision_dim_(kJoints * control_count_),
           controls_(kJoints, control_count_), callback_controls_(kJoints, control_count_),
           gradient_(kJoints, control_count_), hessian_(decision_dim_, decision_dim_),
           coupling_(kAugmentedDim, decision_dim_), coupling_scratch_(kAugmentedDim, decision_dim_)
@@ -122,6 +141,7 @@ public:
     }
 
     int firstHoldSteps() const { return first_hold_steps_; }
+    const PredictionTimes& predictionTimes() const { return times_; }
     int controlBlock(int step) const { return std::max(0, step - first_hold_steps_ + 1); }
     ControlSequence& controls() { return controls_; }
 
@@ -162,7 +182,7 @@ public:
             cost += cost_ffun(states_[k], torque, reference_.row(k).transpose(), tracking_q_);
             {
                 const ScopedTimer step_timer(timing_.integration_step);
-                states_[k + 1] = dynamics_.step(states_[k], torque);
+                states_[k + 1] = dynamics_.step(states_[k], torque, times_[k + 1] - times_[k]);
             }
             if (!states_[k + 1].allFinite() || !std::isfinite(cost)) {
                 return std::numeric_limits<double>::infinity();
@@ -265,12 +285,13 @@ private:
             InputMatrix B;
             {
                 const ScopedTimer assembly_timer(timing_.jacobian_assembly);
+                const double dt = times_[k + 1] - times_[k];
                 A.setZero();
                 A.topLeftCorner<kStateDim, kStateDim>().setIdentity();
-                A.block<kJoints, kJoints>(0, kJoints).diagonal().setConstant(kStep);
-                A.block<kJoints, kStateDim>(kJoints, 0) += kStep * acceleration.leftCols<kStateDim>();
+                A.block<kJoints, kJoints>(0, kJoints).diagonal().setConstant(dt);
+                A.block<kJoints, kStateDim>(kJoints, 0) += dt * acceleration.leftCols<kStateDim>();
                 B.setZero();
-                B.middleRows<kJoints>(kJoints) = kStep * acceleration.rightCols<kJoints>();
+                B.middleRows<kJoints>(kJoints) = dt * acceleration.rightCols<kJoints>();
                 B.bottomRows<kJoints>().setIdentity();
             }
             {
@@ -335,7 +356,9 @@ private:
     ControlDynamics& dynamics_;
     const TrackingQ tracking_q_;
     MpcTiming& timing_;
-    const int first_hold_steps_, control_count_, decision_dim_;
+    const int first_hold_steps_;
+    const PredictionTimes times_;
+    const int control_count_, decision_dim_;
     AugmentedState initial_;
     ReferenceWindow reference_;
     std::array<AugmentedState, kNodes> states_;
@@ -368,7 +391,7 @@ MpcSolver::MpcSolver(const std::string& urdf, const TrackingQ& Q, double control
         throw std::invalid_argument("Invalid Franka torque limits in the URDF");
     }
     const JointVector limit = effort_limit_.array() - kTorqueMargin;
-    acados_ = std::make_unique<AcadosSolver>(dynamics_, limit, Q, timing_, holdSteps(control_hold_s));
+    acados_ = std::make_unique<AcadosSolver>(dynamics_, limit, Q, timing_, control_hold_s);
 }
 
 MpcSolver::~MpcSolver() = default;
@@ -376,6 +399,11 @@ MpcSolver::~MpcSolver() = default;
 int MpcSolver::firstHoldSteps() const
 {
     return acados_->firstHoldSteps();
+}
+
+const PredictionTimes& MpcSolver::predictionTimes() const
+{
+    return acados_->predictionTimes();
 }
 
 JointVector MpcSolver::solve(double time, const State& measured, const JointVector& previous_torque,
@@ -389,11 +417,16 @@ JointVector MpcSolver::solve(double time, const State& measured, const JointVect
 
     TorqueWindow step_guess;
     if (result_ && time >= result_->time) {
-        // Shift by the elapsed sampling steps and repeat the last torque to fill the tail.
-        const double elapsed = std::min(time - result_->time, (kIntervals - 1) * kStep);
-        const int shift = static_cast<int>(std::lround(elapsed / kStep));
+        // Sample the previous piecewise-constant plan at the new interval start times.
+        const auto& times = predictionTimes();
+        const double elapsed = time - result_->time;
+        int previous_step = 0;
         for (int k = 0; k < kIntervals; ++k) {
-            step_guess.row(k) = result_->torque.row(std::min(k + shift, kIntervals - 1));
+            const double target = elapsed + times[k];
+            while (previous_step + 1 < kIntervals && times[previous_step + 1] <= target + 1e-12) {
+                ++previous_step;
+            }
+            step_guess.row(k) = result_->torque.row(previous_step);
         }
     } else if (torque_guess) {
         if (!torque_guess->allFinite()) throw std::invalid_argument("Non-finite torque guess");

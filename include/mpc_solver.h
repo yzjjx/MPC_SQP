@@ -3,12 +3,15 @@
 #include "Control_Dynamics.h"
 #include "cost_ffun.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <memory>
 #include <optional>
 
 namespace franka_mpc {
+
+using PredictionTimes = std::array<double, kNodes>;  // Seconds relative to the measured state.
 
 struct TimingMetric {
     std::chrono::steady_clock::duration elapsed{};
@@ -46,6 +49,7 @@ public:
                       const ReferenceWindow& reference, const TorqueWindow* torque_guess = nullptr);
     JointVector referenceTorque(const State& state, const JointVector& acceleration);
     int firstHoldSteps() const;
+    const PredictionTimes& predictionTimes() const;
     const std::optional<MpcResult>& result() const { return result_; }
     const MpcTiming& timing() const { return timing_; }
 

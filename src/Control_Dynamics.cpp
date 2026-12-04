@@ -26,13 +26,13 @@ ControlDynamics::ControlDynamics(const std::string& urdf) : model_(loadModel(urd
 {
 }
 
-AugmentedState ControlDynamics::step(const AugmentedState& x, const JointVector& u)
+AugmentedState ControlDynamics::step(const AugmentedState& x, const JointVector& u, double dt)
 {
     const auto q = x.head<kJoints>();
     const auto dq = x.segment<kJoints>(kJoints);
     const JointVector ddq = pinocchio::aba(model_, data_, q, dq, u);
     AugmentedState next;
-    next << q + kStep * dq, dq + kStep * ddq, u;
+    next << q + dt * dq, dq + dt * ddq, u;
     return next;
 }
 

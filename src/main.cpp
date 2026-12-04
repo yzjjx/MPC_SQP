@@ -100,7 +100,7 @@ auto referenceRight(const std::vector<Sample>& path, double time)
 
 TorqueWindow precomputeInitialTorqueGuess(const std::vector<Sample>& path, MpcSolver& solver)
 {
-    const double last_time = std::min(path.back().time, (kIntervals - 1) * kStep);
+    const double last_time = std::min(path.back().time, solver.predictionTimes()[kIntervals - 1]);
     const auto sample_count = static_cast<std::size_t>(referenceRight(path, last_time) - path.begin()) + 1;
     std::vector<JointVector> torques;
     torques.reserve(sample_count);
@@ -128,7 +128,7 @@ TorqueWindow precomputeInitialTorqueGuess(const std::vector<Sample>& path, MpcSo
 
     TorqueWindow guess = TorqueWindow::Zero();
     for (int k = 0; k < kIntervals; ++k) {
-        const double t = k * kStep;
+        const double t = solver.predictionTimes()[k];
         if (t > last_time) break;
         const auto right = referenceRight(path, t);
         const auto left = right - 1;
@@ -140,11 +140,11 @@ TorqueWindow precomputeInitialTorqueGuess(const std::vector<Sample>& path, MpcSo
 }
 
 // 位置和速度使用同一时间戳插值。超出轨迹末尾时保持终点位置，参考速度置零。
-ReferenceWindow referenceAt(const std::vector<Sample>& path, double time)
+ReferenceWindow referenceAt(const std::vector<Sample>& path, double time, const PredictionTimes& offsets)
 {
     ReferenceWindow reference;
     for (int k = 0; k < kNodes; ++k) {
-        const double t = time + k * kStep;
+        const double t = time + offsets[k];
         if (t > path.back().time) {
             reference.row(k).head<kJoints>() = Eigen::Map<const JointVector>(path.back().q.data()).transpose();
             reference.row(k).tail<kJoints>().setZero();
@@ -216,7 +216,7 @@ void track(franka::Robot& robot, MpcSolver& solver, const std::vector<Sample>& p
                            JointVector::Constant(nan)};
         bool solve_started = false;
         try {
-            const auto reference = referenceAt(path, sample.time);
+            const auto reference = referenceAt(path, sample.time, solver.predictionTimes());
             solve_started = true;
             timing.requested_command_torque = solver.solve(sample.time, x, snapshot.previous_command_torque,
                                                             reference, startup_guess);
@@ -504,7 +504,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << usage << "--mpc-period-ms: minimum state-sample interval in ms (default "
                   << kDefaultSolveIntervalMs << ", range [1, " << kMaxCommandAge.count() << ")).\n"
-                  << "Also sets the modeled hold for the first torque in the MPC prediction.\n"
+                  << "The first predicted torque is held for this interval (up to the prediction horizon).\n"
                   << "weights.txt: 7 position weights followed by 7 velocity weights, whitespace separated.\n";
         return 0;
     }
@@ -552,10 +552,10 @@ int main(int argc, char** argv)
         const auto fault_output = timing_directory / (run_name + "_fault.txt");
         franka_mpc::MpcSolver solver(urdf.string(), Q, solve_interval_s);
         std::cout << "MPC horizon " << kPredictionHorizonSeconds << " s, " << kNodes
-                  << " nodes, prediction step " << kStep * 1000.0
+                  << " nodes, first prediction step " << solver.predictionTimes()[1] * 1000.0
                   << " ms, minimum solve interval " << solve_interval_ms
                   << " ms, first torque held for " << solver.firstHoldSteps() << " prediction step(s) ("
-                  << solver.firstHoldSteps() * kStep * 1000.0 << " ms)\n";
+                  << solver.predictionTimes()[solver.firstHoldSteps()] * 1000.0 << " ms)\n";
         std::cout << "SQP_RTI tracking Q diagonal [q1..q7 dq1..dq7]: " << Q.diagonal().transpose() << '\n';
         // 连接机器人前，先沿参考轨迹运行 RNEA，再按预测步长插值得到首轮力矩初值。
         const auto initial_torque_guess = precomputeInitialTorqueGuess(path, solver);

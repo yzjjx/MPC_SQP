@@ -20,7 +20,7 @@ public:
     explicit ControlDynamics(const std::string& urdf);
 
     // x = [q, dq, tau_previous], u = tau. Gravity is compensated by FCI.
-    AugmentedState step(const AugmentedState& x, const JointVector& u);
+    AugmentedState step(const AugmentedState& x, const JointVector& u, double dt = kStep);
     AccelerationJacobian accelerationJacobian(const State& x, const JointVector& u);
     JointVector inverseDynamics(const State& x, const JointVector& acceleration);
     JointVector effortLimits() const;
