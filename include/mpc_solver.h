@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Control_Dynamics.h"
-#include "cost_ffun.h"
+#include "cost_fun.h"
 
 #include <array>
 #include <chrono>
@@ -12,6 +12,7 @@
 namespace franka_mpc {
 
 using PredictionTimes = std::array<double, kNodes>;  // Seconds relative to the measured state.
+enum class SolverMode { rti, sqp };
 
 struct TimingMetric {
     std::chrono::steady_clock::duration elapsed{};
@@ -35,32 +36,44 @@ struct MpcResult {
     double time;
     double cost;
     double constraint_violation;
-    bool converged;  // Legacy log field: RTI step succeeded, without an NLP convergence test.
+    bool converged;  // RTI step succeeded, or full SQP met its convergence criteria.
 };
 
-class MpcSolver {
+// main.cpp uses this interface for both independent solver implementations.
+class MpcController {
 public:
-    explicit MpcSolver(const std::string& urdf, const TrackingQ& Q = defaultTrackingQ(),
-                       double control_hold_s = kStep);
-    ~MpcSolver();
-
-    // Return the first torque in the plan. Each reference row is [q_ref, dq_ref].
-    JointVector solve(double time, const State& measured, const JointVector& previous_torque,
-                      const ReferenceWindow& reference, const TorqueWindow* torque_guess = nullptr);
-    JointVector referenceTorque(const State& state, const JointVector& acceleration);
-    int firstHoldSteps() const;
-    const PredictionTimes& predictionTimes() const;
+    virtual ~MpcController() = default;
+    virtual JointVector solve(double time, const State& measured, const JointVector& previous_torque,
+                              const ReferenceWindow& reference, const TorqueWindow* torque_guess = nullptr) = 0;
+    virtual JointVector referenceTorque(const State& state, const JointVector& acceleration) = 0;
+    virtual int firstHoldSteps() const = 0;
+    virtual const PredictionTimes& predictionTimes() const = 0;
     const std::optional<MpcResult>& result() const { return result_; }
     const MpcTiming& timing() const { return timing_; }
 
-private:
-    class AcadosSolver;
-
-    ControlDynamics dynamics_;
-    const JointVector effort_limit_;
+protected:
     std::optional<MpcResult> result_;
     MpcTiming timing_;
+};
+
+class MpcSolver : public MpcController {
+public:
+    explicit MpcSolver(const std::string& urdf, const TrackingQ& Q = defaultTrackingQ(),
+                       double control_hold_s = kStep);
+    ~MpcSolver() override;
+    JointVector solve(double time, const State& measured, const JointVector& previous_torque,
+                      const ReferenceWindow& reference, const TorqueWindow* torque_guess = nullptr) override;
+    JointVector referenceTorque(const State& state, const JointVector& acceleration) override;
+    int firstHoldSteps() const override;
+    const PredictionTimes& predictionTimes() const override;
+
+private:
+    class AcadosSolver;
+    ControlDynamics dynamics_;
+    const JointVector effort_limit_;
     std::unique_ptr<AcadosSolver> acados_;
 };
+
+std::unique_ptr<MpcController> makeSolver2(const std::string& urdf, const TrackingQ& Q, double control_hold_s);
 
 }  // namespace franka_mpc

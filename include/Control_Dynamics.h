@@ -17,12 +17,19 @@ class ControlDynamics {
 public:
     using AccelerationJacobian = Eigen::Matrix<double, kJoints, kAugmentedDim>;
 
+    // 创建构造函数
     explicit ControlDynamics(const std::string& urdf);
 
-    // x = [q, dq, tau_previous], u = tau. Gravity is compensated by FCI.
+    // x = [q, dq, tau_previous]
+    // 函数用来进行显式欧拉积分，AugmentedState Eigen，21*1的矩阵
     AugmentedState step(const AugmentedState& x, const JointVector& u, double dt = kStep);
+
+    // 计算加速度雅可比矩阵
     AccelerationJacobian accelerationJacobian(const State& x, const JointVector& u);
+
+    // 进行RNEA计算，优化器初始变量计算
     JointVector inverseDynamics(const State& x, const JointVector& acceleration);
+
     JointVector effortLimits() const;
 
 private:

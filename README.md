@@ -4,9 +4,92 @@
 
 力矩初始猜测使用RNEA计算，方便优化器计算
 
-## 代码概述
+## 实现流程
 
-待补充
+### 动力学建模与递推
+主要代码实在在文件：`src\Control_Dynamics.cpp`  
+
+首先是加载模型的函数 `loadModel(const std::string& urdf)`  输入URDF地址即可建立无重力补偿模型
+
+之后，创建构造函数，进行成员初始化
+
+```c++
+ControlDynamics::ControlDynamics(const std::string& urdf)
+    : model_(loadModel(urdf)), data_(model_)
+{
+}
+```
+
+然后，写推进下一状态的函数step，其中变量类型`AugmentedState`等可以在头文件`include\franka_types.h` 里面查看
+
+```c++
+AugmentedState ControlDynamics::step(const AugmentedState& x, const JointVector& u, double dt)
+{
+    const auto q = x.head<kJoints>();
+    const auto dq = x.segment<kJoints>(kJoints);
+    const JointVector ddq = pinocchio::aba(model_, data_, q, dq, u);
+    AugmentedState next;
+    next << q + dt * dq, dq + dt * ddq, u;
+    return next;
+}
+```
+
+同时也提供了其余的计算函数，如计算加速度雅可比矩阵的函数：  `AccelerationJacobian accelerationJacobian(const State& x, const JointVector& u);`  即 $J_u = \frac{\partial ddq}{\partial u} $ ，还有计算RNEA的函数 `JointVector inverseDynamics(const State& x, const JointVector& acceleration);`
+
+### 代价函数
+先说代价函数，代价函数相对来说好构建一些，单个预测节点的原始数学公式为：
+
+$$
+\begin{equation*}
+\ell_k(x_k, u_k)
+= \big(s_k - s_k^{\mathrm{ref}}\big)^\top Q \big(s_k - s_k^{\mathrm{ref}}\big)
++ 10^{-4} \|u_k - u_{k-1}\|_2^2
+\end{equation*}
+$$
+
+其中 $s_k$ 为所有状态向量，前面为期望位置，后面为期望速度。上述公式前面一项为误差计算，后面一项为力矩平滑项
+
+之后，还有计算代价函数梯度的函数`cost_fun_gradient(const AugmentedState& x, const JointVector& torque, const State& reference,Eigen::Ref<Eigen::VectorXd> Lx, Eigen::Ref<Eigen::VectorXd> Lu, const TrackingQ& Q)`
+
+代码使用计算之后的梯度
+
+$$
+\frac{\partial}{\partial s_i} \big[ w_i (s_i - s_i^{\mathrm{ref}})^2 \big]
+= 2 w_i (s_i - s_i^{\mathrm{ref}}).
+$$
+
+之后再后面加入代价函数对力矩的梯度
+
+$$
+\frac{\partial \ell_{\Delta u}}{\partial u_k}
+= 2\lambda \left(u_k - u_{k-1}\right).
+$$
+
+后面还有计算代价函数Hessian的函数
+
+以第七轴位置误差加了权重10为例，得到Hessian计算为：
+
+$$
+\underbrace{10(q_7 - q_7^{\mathrm{ref}})^2}_{\text{代价}}
+\xrightarrow{\text{求一次导数}}
+\underbrace{20(q_7 - q_7^{\mathrm{ref}})}_{\text{梯度}}
+\xrightarrow{\text{再求一次导数}}
+\underbrace{20}_{\text{Hessian 对应元素}}.
+$$
+
+这里可以使用MATLAB方便计算Hessian的符号表达式，参见代码：`MATLAB_code\Hessian_test.m`
+
+<div align="center">
+    <img src="fig\Hessian符号求解.png">
+    <br>
+</div>
+
+### 约束函数
+
+这里约束函数只有不等式约束，比较简单，不再进行说明，参考代码`src\nonlcon.cpp`
+
+### 控制器函数
+
 
 ## 实验
 

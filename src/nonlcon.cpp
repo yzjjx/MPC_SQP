@@ -1,7 +1,7 @@
 #include "nonlcon.h"
 
 namespace franka_mpc {
-
+// 等式约束为空
 ConstraintValues nonlcon(const JointVector& torque, const JointVector& effort_limit)
 {
     ConstraintVector g;

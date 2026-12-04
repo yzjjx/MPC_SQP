@@ -19,8 +19,9 @@ add_executable(franka_mpc
     src/main.cpp
     src/examples_common.cpp
     src/mpc_solver.cpp
+    src/mpc_solver2.cpp
     src/Control_Dynamics.cpp
-    src/cost_ffun.cpp
+    src/cost_fun.cpp
     src/nonlcon.cpp)
 target_compile_features(franka_mpc PRIVATE cxx_std_20)
 target_include_directories(franka_mpc PRIVATE include)

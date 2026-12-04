@@ -1,6 +1,6 @@
 #include "mpc_solver.h"
 
-#include "cost_ffun.h"
+#include "cost_fun.h"
 #include "nonlcon.h"
 
 #include <acados_c/ocp_nlp_interface.h>
@@ -26,6 +26,7 @@ using InputMatrix = Eigen::Matrix<double, kAugmentedDim, kJoints>;
 using TorqueMatrix = Eigen::Matrix<double, kJoints, kJoints>;
 using StateInputCoupling = Eigen::Matrix<double, kAugmentedDim, Eigen::Dynamic>;
 
+// 先不管
 int holdSteps(double hold_s)
 {
     if (!std::isfinite(hold_s) || hold_s <= 0.0) {
@@ -179,7 +180,7 @@ public:
         double cost = 0.0;
         for (int k = 0; k < kIntervals; ++k) {
             const JointVector torque = controls.col(controlBlock(k));
-            cost += cost_ffun(states_[k], torque, reference_.row(k).transpose(), tracking_q_);
+            cost += cost_fun(states_[k], torque, reference_.row(k).transpose(), tracking_q_);
             {
                 const ScopedTimer step_timer(timing_.integration_step);
                 states_[k + 1] = dynamics_.step(states_[k], torque, times_[k + 1] - times_[k]);
@@ -188,7 +189,7 @@ public:
                 return std::numeric_limits<double>::infinity();
             }
         }
-        return cost + cost_ffun(states_.back(), reference_.row(kIntervals).transpose(), tracking_q_);
+        return cost + cost_fun(states_.back(), reference_.row(kIntervals).transpose(), tracking_q_);
     }
 
     ReferenceWindow predictedStates() const
@@ -256,7 +257,7 @@ private:
         AugmentedState p;
         {
             const ScopedTimer gradient_timer(timing_.cost_gradient);
-            cost_ffun_gradient(states_.back(), reference_.row(kIntervals).transpose(), p, tracking_q_);
+            cost_fun_gradient(states_.back(), reference_.row(kIntervals).transpose(), p, tracking_q_);
         }
 
         StateMatrix P, Lxx;
@@ -264,8 +265,8 @@ private:
         TorqueMatrix Luu;
         if (with_hessian) {
             const ScopedTimer local_timer(timing_.local_hessian);
-            cost_ffun_hessian(P, tracking_q_);
-            cost_ffun_hessian(Lxx, Lxu, Luu, tracking_q_);
+            cost_fun_hessian(P, tracking_q_);
+            cost_fun_hessian(Lxx, Lxu, Luu, tracking_q_);
         }
 
         // Differentiate the rollout in reverse. p and P are the state gradient
@@ -298,7 +299,7 @@ private:
                 const ScopedTimer gradient_timer(timing_.cost_gradient);
                 AugmentedState Lx;
                 JointVector Lu;
-                cost_ffun_gradient(x, torque, reference_.row(k).transpose(), Lx, Lu, tracking_q_);
+                cost_fun_gradient(x, torque, reference_.row(k).transpose(), Lx, Lu, tracking_q_);
                 if (shared_with_next_step) {
                     gradient_.col(block) += Lu + B.transpose() * p;
                 } else {

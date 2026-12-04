@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -98,7 +99,7 @@ auto referenceRight(const std::vector<Sample>& path, double time)
         [](const Sample& sample, double target) { return sample.time < target; });
 }
 
-TorqueWindow precomputeInitialTorqueGuess(const std::vector<Sample>& path, MpcSolver& solver)
+TorqueWindow precomputeInitialTorqueGuess(const std::vector<Sample>& path, MpcController& solver)
 {
     const double last_time = std::min(path.back().time, solver.predictionTimes()[kIntervals - 1]);
     const auto sample_count = static_cast<std::size_t>(referenceRight(path, last_time) - path.begin()) + 1;
@@ -188,7 +189,7 @@ struct CycleTiming {
     JointVector previous_command_torque, requested_command_torque;
 };
 
-void track(franka::Robot& robot, MpcSolver& solver, const std::vector<Sample>& path,
+void track(franka::Robot& robot, MpcController& solver, const std::vector<Sample>& path,
            const TorqueWindow& initial_torque_guess, double solve_interval_s,
            std::vector<Sample>& measured, std::vector<CycleTiming>& timings,
            std::vector<CommandApplication>& applications,
@@ -228,7 +229,7 @@ void track(franka::Robot& robot, MpcSolver& solver, const std::vector<Sample>& p
             timing.end = Clock::now();
             if (!stop.stop_requested()) {
                 if (timing.end - snapshot.received_at >= kMaxCommandAge) {
-                    throw std::runtime_error("acados SQP_RTI MPC exceeded the 100 ms command age limit");
+                    throw std::runtime_error("MPC exceeded the 100 ms command age limit");
                 }
                 published = {timings.size() + 1, snapshot.received_at, timing.requested_command_torque};
                 timing.published = true;
@@ -500,9 +501,10 @@ void writeSamples(std::ostream& file, const std::vector<Sample>& samples)
 int main(int argc, char** argv)
 {
     constexpr std::string_view usage =
-        "Usage: franka_mpc [--mpc-period-ms ms] [--q-weights weights.txt] [trajectory.txt [panda.urdf]]\n";
+        "Usage: franka_mpc [--solver 1|2] [--mpc-period-ms ms] [--q-weights weights.txt] [trajectory.txt [panda.urdf]]\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << usage << "--mpc-period-ms: minimum state-sample interval in ms (default "
+        std::cout << usage << "--solver: 1 = SQP_RTI (default), 2 = full SQP per measurement.\n"
+                  << "--mpc-period-ms: minimum state-sample interval in ms (default "
                   << kDefaultSolveIntervalMs << ", range [1, " << kMaxCommandAge.count() << ")).\n"
                   << "The first predicted torque is held for this interval (up to the prediction horizon).\n"
                   << "weights.txt: 7 position weights followed by 7 velocity weights, whitespace separated.\n";
@@ -510,6 +512,7 @@ int main(int argc, char** argv)
     }
     try {
         double solve_interval_ms = kDefaultSolveIntervalMs;
+        SolverMode mode = SolverMode::rti;
         std::optional<fs::path> weights_file;
         int first_path = 1;
         while (first_path < argc && std::string_view(argv[first_path]).starts_with("--")) {
@@ -526,6 +529,10 @@ int main(int argc, char** argv)
                     solve_interval_ms >= kMaxCommandAge.count()) {
                     throw std::invalid_argument("--mpc-period-ms must be a finite number in [1, 100)");
                 }
+            } else if (option == "--solver") {
+                if (value == "1") mode = SolverMode::rti;
+                else if (value == "2") mode = SolverMode::sqp;
+                else throw std::invalid_argument("--solver must be 1 or 2");
             } else if (option == "--q-weights") {
                 weights_file = value;
             } else {
@@ -544,19 +551,23 @@ int main(int argc, char** argv)
         const auto path = readTrajectory(input);
         const auto directory = root / "Traj_out";
         fs::create_directories(directory);
-        const auto run_name = input.stem().string() + "_rti_" + runTimestamp();
+        const auto run_name = input.stem().string() + (mode == SolverMode::sqp ? "_sqp_" : "_rti_") + runTimestamp();
         const auto output = directory / (run_name + "_actual.txt");
         const auto timing_directory = root / "Time_out";
         fs::create_directories(timing_directory);
         const auto timing_output = timing_directory / (run_name + "_timing.txt");
         const auto fault_output = timing_directory / (run_name + "_fault.txt");
-        franka_mpc::MpcSolver solver(urdf.string(), Q, solve_interval_s);
+        std::unique_ptr<MpcController> controller;
+        if (mode == SolverMode::sqp) controller = makeSolver2(urdf.string(), Q, solve_interval_s);
+        else controller = std::make_unique<MpcSolver>(urdf.string(), Q, solve_interval_s);
+        auto& solver = *controller;
         std::cout << "MPC horizon " << kPredictionHorizonSeconds << " s, " << kNodes
                   << " nodes, first prediction step " << solver.predictionTimes()[1] * 1000.0
                   << " ms, minimum solve interval " << solve_interval_ms
                   << " ms, first torque held for " << solver.firstHoldSteps() << " prediction step(s) ("
                   << solver.predictionTimes()[solver.firstHoldSteps()] * 1000.0 << " ms)\n";
-        std::cout << "SQP_RTI tracking Q diagonal [q1..q7 dq1..dq7]: " << Q.diagonal().transpose() << '\n';
+        std::cout << (mode == SolverMode::sqp ? "SQP" : "SQP_RTI")
+                  << " tracking Q diagonal [q1..q7 dq1..dq7]: " << Q.diagonal().transpose() << '\n';
         // 连接机器人前，先沿参考轨迹运行 RNEA，再按预测步长插值得到首轮力矩初值。
         const auto initial_torque_guess = precomputeInitialTorqueGuess(path, solver);
         std::vector<Sample> measured;
